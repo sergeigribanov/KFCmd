@@ -27,6 +27,58 @@
  * @author Sergei Gribanov
  * Contact: ssgribanov@gmail.com
  *
+ * =============================================================================
+ * PARAMETER LAYOUT OF A CHARGED TRACK (identical throughout the whole file)
+ * =============================================================================
+ *   0 --- pt            transverse momentum [GeV]
+ *   1 --- ctg theta     ("eta" in the formulas) [1]
+ *   2 --- phi           azimuthal angle at the point of closest approach [rad]
+ *   3 --- rho           impact parameter [cm]
+ *   4 --- tz            z coordinate of the point of closest approach [cm]
+ *   5 --- ct_out        "c*t" of the OUTPUT vertex (the decay point) [cm]
+ *   6 --- ct_in         "c*t" of the INPUT  vertex (fixed to 0 by the ctor)
+ *
+ * The trajectory is a helix in the magnetic field B along z. With
+ *     E     = sqrt(m^2 + (1+eta^2) * pt^2)
+ *     qBc   = q * B * c
+ *     w     = qBc / E                 (angular frequency per unit of length)
+ *     alpha = w * ct - phi            (azimuthal rotation over ct)
+ *     r     = pt / qBc                (curvature radius)
+ *     a     = r - rho
+ * one obtains
+ *     px    =  pt * cos(alpha)
+ *     py    = -pt * sin(alpha)
+ *     pz    =  pt * eta
+ *     X     =  x_beam + a*sin(phi) + r*sin(alpha)
+ *     Y     =  y_beam - a*cos(phi) + r*cos(alpha)
+ *     Z     =  tz + pt*eta*ct / E
+ * where "ct" is ct_out for the output vertex and ct_in for the input one.
+ *
+ * =============================================================================
+ * TWO SETS OF ACCESSORS
+ * =============================================================================
+ * Every quantity is available in two forms:
+ *
+ *   calc*...Component()  - returns a freshly built object (double, VectorXd or
+ *                          MatrixXd). Kept for the public interface, for the
+ *                          user code and for the regression tests. The vector
+ *                          and matrix versions allocate a FULL-LENGTH object
+ *                          (the size of the whole parameter vector), which is
+ *                          convenient but expensive.
+ *
+ *   add*...Component()   - accumulates scale * quantity DIRECTLY into a
+ *                          caller-owned buffer, writing only the entries that
+ *                          belong to this particle. This is the path used by
+ *                          the constraints while an optimization is running.
+ *
+ * The two forms evaluate exactly the same expressions on exactly the same
+ * values; only the destination of the result differs. The add* versions exist
+ * because the fit is otherwise memory bound: a momentum constraint built from
+ * four particles used to perform five heap allocations of N doubles (N = 64
+ * for the K_S K pi hypotheses) in order to produce three or four numbers, and
+ * a gradient-based external solver asks for the Jacobian of every constraint at
+ * every trial point of its line search.
+ * =============================================================================
  */
 
 #include "kfcmd/core/ChargedParticle.hpp"
@@ -34,43 +86,14 @@
 #include <TMath.h>
 #include <cmath>
 
-// -----------------------------------------------------------------------------
-// Parameter layout of a charged track (identical throughout the file):
-//     0 --- pt
-//     1 --- ctg theta   ("eta" in the formulas)
-//     2 --- phi
-//     3 --- rho
-//     4 --- tz
-//     5 --- ct_out (the time parameter of the OUTPUT vertex)
-//     6 --- ct_in  (the time parameter of the INPUT  vertex)
-//
-// The azimuthal angle and the unmeasured time parameters enter the equations of
-// motion as alpha = w*ct - phi, w = q*B*c/E, E = sqrt(m^2 + (1+eta^2)*pt^2).
-//
-// IMPORTANT: the four "add*D2*" methods below are block-only implementations of
-// the corresponding "calc*D2*" methods. They evaluate the SAME formulas on the
-// SAME values; the only difference is that the results are written into a
-// compact fixed-size 7x7 matrix (local indices 0..6) instead of a scattered
-// 7x7 sub-block of a full N x N matrix. This is the entire content of the
-// optimisation - the fit result does not change, only the amount of allocated
-// and touched memory.
-//
-// The file ends with the four accessors of the magnetic field and of the beam
-// position constants (setMagneticField, setBeamX, setBeamY, getMagneticField).
-// They are declared in the header and MUST be defined here: without them the
-// shared library is linked with unresolved symbols and every executable that
-// links against libkfcmd_core fails with
-//     undefined reference to `kfcmd::core::ChargedParticle::setBeamX(...)'
-//     undefined reference to `kfcmd::core::ChargedParticle::setBeamY(...)'
-//     undefined reference to `kfcmd::core::ChargedParticle::setMagneticField(...)'
-//     undefined reference to `kfcmd::core::ChargedParticle::getMagneticField()'
-// -----------------------------------------------------------------------------
-
 const double kfcmd::core::ChargedParticle::_c = 2.99792458e-3;
 
 kfcmd::core::ChargedParticle::ChargedParticle(const std::string& name, double mass,
                                         double charge)
     : kfbase::core::VertexParticle(name, 7, mass, charge) {
+  // The azimuthal angle is periodical; the limits below keep the optimizer away
+  // from absurd values but are deliberately wide, because the physics limits
+  // are imposed by the track quality cuts of the user code, not here.
   setPeriod(2, 0, 2 * TMath::Pi());
   setLowerLimit(0, 0);
   setUpperLimit(0, 1.1);
@@ -86,10 +109,17 @@ kfcmd::core::ChargedParticle::ChargedParticle(const std::string& name, double ma
   setUpperLimit(5, 100.);
   setLowerLimit(6, -100.);
   setUpperLimit(6, 100.);
+  // ct_in is fixed: the track is parameterised by the point of closest approach
+  // and by the flight time to the decay point only. addInputVertexConstraintsXYZ()
+  // releases this parameter when the input vertex has to float.
   fixParameter(6, 0.);
 }
 
 kfcmd::core::ChargedParticle::~ChargedParticle() {}
+
+// =============================================================================
+// Four-momentum components.
+// =============================================================================
 
 double kfcmd::core::ChargedParticle::calcOutputMomentumComponent(const Eigen::VectorXd& x,
                                                                  kfbase::core::MOMENT_COMPONENT component) const {
@@ -129,13 +159,9 @@ double kfcmd::core::ChargedParticle::calcOutputMomentumComponent(const Eigen::Ve
 
 double kfcmd::core::ChargedParticle::calcInputMomentumComponent(const Eigen::VectorXd& x,
                                                                 kfbase::core::MOMENT_COMPONENT component) const {
-  // 0 --- pt
-  // 1 --- ctg theta
-  // 2 --- phi
-  // 3 --- rho
-  // 4 --- tz
-  // 5 --- ct_out
-  // 6 --- ct_in
+  // Identical to the output version, but evaluated at ct_in (slot 6) instead of
+  // ct_out (slot 5). The two are mathematically the same function of a
+  // different parameter.
   const long pt_i = getBeginIndex();
   double result = 0;
   double ct_in = x(pt_i + 6);
@@ -162,6 +188,17 @@ double kfcmd::core::ChargedParticle::calcInputMomentumComponent(const Eigen::Vec
   }
   return result;
 }
+
+// =============================================================================
+// Gradients of the four-momentum components.
+//
+// Only the first derivative of w with respect to (pt, eta) is needed here:
+//     dw_de   = -w / E
+//     de_dpt  = pt * (1 + eta^2) / E
+//     de_deta = pt^2 * eta / E
+//     dw_dpt  = dw_de * de_dpt
+//     dw_deta = dw_de * de_deta
+// =============================================================================
 
 Eigen::VectorXd kfcmd::core::ChargedParticle::calcOutputDMomentumComponent(const Eigen::VectorXd& x,
                                                                            kfbase::core::MOMENT_COMPONENT component) const {
@@ -197,12 +234,15 @@ Eigen::VectorXd kfcmd::core::ChargedParticle::calcOutputDMomentumComponent(const
   double py = -pt * sinA;
   switch (component) {
     case kfbase::core::MOMENT_X:
+      // d(px)/d(phi) = +pt*sin(alpha) = -py
       result(pt_i + 2) = -py;
       result(pt_i) = cosA + dw_dpt * py * ct_out;
       result(pt_i + 1) = dw_deta * py * ct_out;
       result(time_i) = w * py;
       break;
     case kfbase::core::MOMENT_Y:
+      // d(py)/d(phi) = -pt*cos(alpha) = -px  => stored as +px because the
+      // component is -pt*sin(alpha) and d(-sin)/d(phi) = -cos*(-1) = +cos
       result(pt_i + 2) = px;
       result(pt_i) = -sinA - dw_dpt * px * ct_out;
       result(pt_i + 1) = -dw_deta * px * ct_out;
@@ -222,13 +262,7 @@ Eigen::VectorXd kfcmd::core::ChargedParticle::calcOutputDMomentumComponent(const
 
 Eigen::VectorXd kfcmd::core::ChargedParticle::calcInputDMomentumComponent(const Eigen::VectorXd& x,
                                                                           kfbase::core::MOMENT_COMPONENT component) const {
-  // 0 --- pt
-  // 1 --- ctg theta
-  // 2 --- phi
-  // 3 --- rho
-  // 4 --- tz
-  // 5 --- ct_out
-  // 6 --- ct_in
+  // Identical to the output version with ct_out replaced by ct_in (slot 6).
   const long pt_i = getBeginIndex();
   const long time_i = pt_i + 6;
   Eigen::VectorXd result = Eigen::VectorXd::Zero(x.size());
@@ -277,6 +311,23 @@ Eigen::VectorXd kfcmd::core::ChargedParticle::calcInputDMomentumComponent(const 
   return result;
 }
 
+// =============================================================================
+// Hessians of the four-momentum components.
+//
+// In addition to the first derivatives of w, the second derivatives are needed:
+//     d2w_d2e     =  2 * w / E^2
+//     d2e_d2pt    =  c0/E - de_dpt^2/E
+//     d2e_dpt_deta=  2*eta*pt/E - de_dpt*de_deta/E
+//     d2e_d2eta   =  pt^2/E - de_deta^2/E
+//     d2w_d2pt    =  d2w_d2e*de_dpt^2      + dw_de*d2e_d2pt
+//     d2w_dpt_deta=  d2w_d2e*de_dpt*de_deta + dw_de*d2e_dpt_deta
+//     d2w_d2eta   =  d2w_d2e*de_deta^2     + dw_de*d2e_d2eta
+// with c0 = 1 + eta^2.
+//
+// The resulting matrix is symmetric; every pair is written once and mirrored by
+// an assignment, so there is no risk of an asymmetric result.
+// =============================================================================
+
 Eigen::MatrixXd kfcmd::core::ChargedParticle::calcOutputD2MomentumComponent(const Eigen::VectorXd& x,
                                                                             kfbase::core::MOMENT_COMPONENT component) const {
   // 0 --- pt
@@ -319,6 +370,8 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcOutputD2MomentumComponent(cons
   double cosA = std::cos(alpha);
   double px = pt * cosA;
   double py = -pt * sinA;
+  // First derivatives of py and px; they appear inside the second derivatives
+  // because the latter are differentiated products.
   double dpy_dpt = -sinA - dw_dpt * px * ct_out;
   double dpy_deta = -dw_deta * px * ct_out;
   double dpy_dct = -w * px;
@@ -367,6 +420,7 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcOutputD2MomentumComponent(cons
       result(time_i, time_i) = -w * dpx_dct;
       break;
     case kfbase::core::MOMENT_Z:
+      // pz = pt * eta is bilinear: only the mixed derivative survives.
       result(pt_i, eta_i) = 1;
       result(eta_i, pt_i) = result(pt_i, eta_i);
       break;
@@ -382,13 +436,7 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcOutputD2MomentumComponent(cons
 
 Eigen::MatrixXd kfcmd::core::ChargedParticle::calcInputD2MomentumComponent(const Eigen::VectorXd& x,
                                                                            kfbase::core::MOMENT_COMPONENT component) const {
-  // 0 --- pt
-  // 1 --- ctg theta
-  // 2 --- phi
-  // 3 --- rho
-  // 4 --- tz
-  // 5 --- ct_out
-  // 6 --- ct_in
+  // Identical to the output version with ct_out replaced by ct_in (slot 6).
   const long pt_i = getBeginIndex();
   const long eta_i = pt_i + 1;
   const long phi_i = pt_i + 2;
@@ -483,6 +531,10 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcInputD2MomentumComponent(const
   return result;
 }
 
+// =============================================================================
+// Vertex components.
+// =============================================================================
+
 double kfcmd::core::ChargedParticle::calcOutputVertexComponent(const Eigen::VectorXd& x,
                                                                kfbase::core::VERTEX_COMPONENT component) const {
   // 0 --- pt
@@ -521,13 +573,7 @@ double kfcmd::core::ChargedParticle::calcOutputVertexComponent(const Eigen::Vect
 
 double kfcmd::core::ChargedParticle::calcInputVertexComponent(const Eigen::VectorXd& x,
                                                               kfbase::core::VERTEX_COMPONENT component) const {
-  // 0 --- pt
-  // 1 --- ctg theta
-  // 2 --- phi
-  // 3 --- rho
-  // 4 --- tz
-  // 5 --- ct_out
-  // 6 --- ct_in
+  // Identical to the output version with ct_out replaced by ct_in.
   long pt_i = getBeginIndex();
   double result = 0;
   double ct_in = x(pt_i + 6);
@@ -618,13 +664,7 @@ Eigen::VectorXd kfcmd::core::ChargedParticle::calcOutputDVertexComponent(const E
 
 Eigen::VectorXd kfcmd::core::ChargedParticle::calcInputDVertexComponent(const Eigen::VectorXd& x,
                                                                         kfbase::core::VERTEX_COMPONENT component) const {
-  // 0 --- pt
-  // 1 --- ctg theta
-  // 2 --- phi
-  // 3 --- rho
-  // 4 --- tz
-  // 5 --- ct_out
-  // 6 --- ct_in
+  // Identical to the output version with ct_out replaced by ct_in.
   long pt_i = getBeginIndex();
   const long time_i = pt_i + 6;
   Eigen::VectorXd result = Eigen::VectorXd::Zero(x.size());
@@ -679,13 +719,10 @@ Eigen::VectorXd kfcmd::core::ChargedParticle::calcInputDVertexComponent(const Ei
 
 Eigen::MatrixXd kfcmd::core::ChargedParticle::calcOutputD2VertexComponent(const Eigen::VectorXd& x,
                                                                           kfbase::core::VERTEX_COMPONENT component) const {
-  // 0 --- pt
-  // 1 --- ctg theta
-  // 2 --- phi
-  // 3 --- rho
-  // 4 --- tz
-  // 5 --- ct_out
-  // 6 --- ct_in
+  // Second derivatives of the trajectory. Only the (pt, eta, phi, rho, ct)
+  // subspace can be non-zero; tz enters linearly, so its row and column stay
+  // empty (and the (ct, ct) entry of Z is empty as well, because Z is linear in
+  // ct).
   long pt_i = getBeginIndex();
   const long eta_i = pt_i + 1;
   const long phi_i = pt_i + 2;
@@ -726,8 +763,8 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcOutputD2VertexComponent(const 
   double dz = pt * eta * ct_out / energy;
   switch (component) {
     case kfbase::core::VERTEX_X:
-      result(pt_i, pt_i) = 2. * dw_dpt * ct_out * cosA / qBc + r * d2w_d2pt * ct_out * cosA -
-        r * dw_dpt * dw_dpt * ct2 * sinA;
+      result(pt_i, pt_i) = 2. * dw_dpt * ct_out * cosA / qBc +
+        r * d2w_d2pt * ct_out * cosA - r * dw_dpt * dw_dpt * ct2 * sinA;
       result(pt_i, eta_i) = dw_deta * ct_out * cosA / qBc +
         r * d2w_dpt_deta * ct_out * cosA - r * dw_dpt * dw_deta * ct2 * sinA;
       result(eta_i, pt_i) = result(pt_i, eta_i);
@@ -736,10 +773,12 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcOutputD2VertexComponent(const 
       result(pt_i, time_i) = w * cosA / qBc + r * dw_dpt * cosA -
         w * r * dw_dpt * ct_out * sinA;
       result(time_i, pt_i) = result(pt_i, time_i);
-      result(eta_i, eta_i) = r * d2w_d2eta * ct_out * cosA - r * dw_deta * dw_deta * ct2 * sinA;
+      result(eta_i, eta_i) = r * d2w_d2eta * ct_out * cosA -
+        r * dw_deta * dw_deta * ct2 * sinA;
       result(eta_i, phi_i) = r * dw_deta * ct_out * sinA;
       result(phi_i, eta_i) = result(eta_i, phi_i);
-      result(eta_i, time_i) = r * dw_deta * cosA - w * r * dw_deta * ct_out * sinA;
+      result(eta_i, time_i) = r * dw_deta * cosA -
+        w * r * dw_deta * ct_out * sinA;
       result(time_i, eta_i) = result(eta_i, time_i);
       result(phi_i, phi_i) = -a * sinP - r * sinA;
       result(phi_i, rho_i) = -cosP;
@@ -749,19 +788,22 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcOutputD2VertexComponent(const 
       result(time_i, time_i) = -w * w * r * sinA;
       break;
     case kfbase::core::VERTEX_Y:
-      result(pt_i, pt_i) = -2. * dw_dpt * ct_out * sinA / qBc - r * d2w_d2pt * ct_out * sinA -
-        r * dw_dpt * dw_dpt * ct2 * cosA;
-      result(pt_i, eta_i) = -dw_deta * ct_out * sinA / qBc - r * d2w_dpt_deta * ct_out * sinA -
-        r * dw_dpt * dw_deta * ct2 * cosA;
+      result(pt_i, pt_i) = -2. * dw_dpt * ct_out * sinA / qBc -
+        r * d2w_d2pt * ct_out * sinA - r * dw_dpt * dw_dpt * ct2 * cosA;
+      result(pt_i, eta_i) = -dw_deta * ct_out * sinA / qBc -
+        r * d2w_dpt_deta * ct_out * sinA - r * dw_dpt * dw_deta * ct2 * cosA;
       result(eta_i, pt_i) = result(pt_i, eta_i);
       result(pt_i, phi_i) = (sinP + sinA) / qBc + r * dw_dpt * ct_out * cosA;
       result(phi_i, pt_i) = result(pt_i, phi_i);
-      result(pt_i, time_i) = -w * sinA / qBc - r * dw_dpt * sinA - r * dw_dpt * w * ct_out * cosA;
+      result(pt_i, time_i) = -w * sinA / qBc - r * dw_dpt * sinA -
+        r * dw_dpt * w * ct_out * cosA;
       result(time_i, pt_i) = result(pt_i, time_i);
-      result(eta_i, eta_i) = -r * d2w_d2eta * ct_out * sinA - r * dw_deta * dw_deta * ct2 * cosA;
+      result(eta_i, eta_i) = -r * d2w_d2eta * ct_out * sinA -
+        r * dw_deta * dw_deta * ct2 * cosA;
       result(eta_i, phi_i) = r * dw_deta * ct_out * cosA;
       result(phi_i, eta_i) = result(eta_i, phi_i);
-      result(eta_i, time_i) = -r * dw_deta * sinA - w * r * dw_deta * ct_out * cosA;
+      result(eta_i, time_i) = -r * dw_deta * sinA -
+        w * r * dw_deta * ct_out * cosA;
       result(time_i, eta_i) = result(eta_i, time_i);
       result(phi_i, phi_i) = a * cosP - r * cosA;
       result(phi_i, rho_i) = -sinP;
@@ -773,8 +815,10 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcOutputD2VertexComponent(const 
     case kfbase::core::VERTEX_Z:
       result(pt_i, pt_i) = -2. * eta * ct_out * de_dpt / energy / energy +
         2. * dz * de_dpt * de_dpt / energy / energy - dz * d2e_d2pt / energy;
-      result(pt_i, eta_i) = ct_out / energy - eta * ct_out * de_deta / energy / energy -
-        pt * ct_out * de_dpt / energy / energy + 2. * dz * de_dpt * de_deta / energy / energy -
+      result(pt_i, eta_i) = ct_out / energy -
+        eta * ct_out * de_deta / energy / energy -
+        pt * ct_out * de_dpt / energy / energy +
+        2. * dz * de_dpt * de_deta / energy / energy -
         dz * d2e_dpt_deta / energy;
       result(eta_i, pt_i) = result(pt_i, eta_i);
       result(pt_i, time_i) = eta / energy - pt * eta * de_dpt / energy / energy;
@@ -790,13 +834,7 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcOutputD2VertexComponent(const 
 
 Eigen::MatrixXd kfcmd::core::ChargedParticle::calcInputD2VertexComponent(const Eigen::VectorXd& x,
                                                                          kfbase::core::VERTEX_COMPONENT component) const {
-  // 0 --- pt
-  // 1 --- ctg theta
-  // 2 --- phi
-  // 3 --- rho
-  // 4 --- tz
-  // 5 --- ct_out
-  // 6 --- ct_in
+  // Identical to the output version with ct_out replaced by ct_in.
   long pt_i = getBeginIndex();
   const long eta_i = pt_i + 1;
   const long phi_i = pt_i + 2;
@@ -837,8 +875,8 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcInputD2VertexComponent(const E
   double dz = pt * eta * ct_in / energy;
   switch (component) {
     case kfbase::core::VERTEX_X:
-      result(pt_i, pt_i) = 2. * dw_dpt * ct_in * cosA / qBc + r * d2w_d2pt * ct_in * cosA -
-        r * dw_dpt * dw_dpt * ct2 * sinA;
+      result(pt_i, pt_i) = 2. * dw_dpt * ct_in * cosA / qBc +
+        r * d2w_d2pt * ct_in * cosA - r * dw_dpt * dw_dpt * ct2 * sinA;
       result(pt_i, eta_i) = dw_deta * ct_in * cosA / qBc +
         r * d2w_dpt_deta * ct_in * cosA - r * dw_dpt * dw_deta * ct2 * sinA;
       result(eta_i, pt_i) = result(pt_i, eta_i);
@@ -847,10 +885,12 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcInputD2VertexComponent(const E
       result(pt_i, time_i) = w * cosA / qBc + r * dw_dpt * cosA -
         w * r * dw_dpt * ct_in * sinA;
       result(time_i, pt_i) = result(pt_i, time_i);
-      result(eta_i, eta_i) = r * d2w_d2eta * ct_in * cosA - r * dw_deta * dw_deta * ct2 * sinA;
+      result(eta_i, eta_i) = r * d2w_d2eta * ct_in * cosA -
+        r * dw_deta * dw_deta * ct2 * sinA;
       result(eta_i, phi_i) = r * dw_deta * ct_in * sinA;
       result(phi_i, eta_i) = result(eta_i, phi_i);
-      result(eta_i, time_i) = r * dw_deta * cosA - w * r * dw_deta * ct_in * sinA;
+      result(eta_i, time_i) = r * dw_deta * cosA -
+        w * r * dw_deta * ct_in * sinA;
       result(time_i, eta_i) = result(eta_i, time_i);
       result(phi_i, phi_i) = -a * sinP - r * sinA;
       result(phi_i, rho_i) = -cosP;
@@ -860,19 +900,22 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcInputD2VertexComponent(const E
       result(time_i, time_i) = -w * w * r * sinA;
       break;
     case kfbase::core::VERTEX_Y:
-      result(pt_i, pt_i) = -2. * dw_dpt * ct_in * sinA / qBc - r * d2w_d2pt * ct_in * sinA -
-        r * dw_dpt * dw_dpt * ct2 * cosA;
-      result(pt_i, eta_i) = -dw_deta * ct_in * sinA / qBc - r * d2w_dpt_deta * ct_in * sinA -
-        r * dw_dpt * dw_deta * ct2 * cosA;
+      result(pt_i, pt_i) = -2. * dw_dpt * ct_in * sinA / qBc -
+        r * d2w_d2pt * ct_in * sinA - r * dw_dpt * dw_dpt * ct2 * cosA;
+      result(pt_i, eta_i) = -dw_deta * ct_in * sinA / qBc -
+        r * d2w_dpt_deta * ct_in * sinA - r * dw_dpt * dw_deta * ct2 * cosA;
       result(eta_i, pt_i) = result(pt_i, eta_i);
       result(pt_i, phi_i) = (sinP + sinA) / qBc + r * dw_dpt * ct_in * cosA;
       result(phi_i, pt_i) = result(pt_i, phi_i);
-      result(pt_i, time_i) = -w * sinA / qBc - r * dw_dpt * sinA - r * dw_dpt * w * ct_in * cosA;
+      result(pt_i, time_i) = -w * sinA / qBc - r * dw_dpt * sinA -
+        r * dw_dpt * w * ct_in * cosA;
       result(time_i, pt_i) = result(pt_i, time_i);
-      result(eta_i, eta_i) = -r * d2w_d2eta * ct_in * sinA - r * dw_deta * dw_deta * ct2 * cosA;
+      result(eta_i, eta_i) = -r * d2w_d2eta * ct_in * sinA -
+        r * dw_deta * dw_deta * ct2 * cosA;
       result(eta_i, phi_i) = r * dw_deta * ct_in * cosA;
       result(phi_i, eta_i) = result(eta_i, phi_i);
-      result(eta_i, time_i) = -r * dw_deta * sinA - w * r * dw_deta * ct_in * cosA;
+      result(eta_i, time_i) = -r * dw_deta * sinA -
+        w * r * dw_deta * ct_in * cosA;
       result(time_i, eta_i) = result(eta_i, time_i);
       result(phi_i, phi_i) = a * cosP - r * cosA;
       result(phi_i, rho_i) = -sinP;
@@ -884,8 +927,10 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcInputD2VertexComponent(const E
     case kfbase::core::VERTEX_Z:
       result(pt_i, pt_i) = -2. * eta * ct_in * de_dpt / energy / energy +
         2. * dz * de_dpt * de_dpt / energy / energy - dz * d2e_d2pt / energy;
-      result(pt_i, eta_i) = ct_in / energy - eta * ct_in * de_deta / energy / energy -
-        pt * ct_in * de_dpt / energy / energy + 2. * dz * de_dpt * de_deta / energy / energy -
+      result(pt_i, eta_i) = ct_in / energy -
+        eta * ct_in * de_deta / energy / energy -
+        pt * ct_in * de_dpt / energy / energy +
+        2. * dz * de_dpt * de_deta / energy / energy -
         dz * d2e_dpt_deta / energy;
       result(eta_i, pt_i) = result(pt_i, eta_i);
       result(pt_i, time_i) = eta / energy - pt * eta * de_dpt / energy / energy;
@@ -900,25 +945,21 @@ Eigen::MatrixXd kfcmd::core::ChargedParticle::calcInputD2VertexComponent(const E
 }
 
 // =============================================================================
-// Block-only accumulators.
+// Block-only accumulators of the SECOND derivatives (7x7, on the stack).
 //
-// Each of the four methods below reproduces the corresponding calc*D2* method
-// verbatim; the only difference is the destination: the results are written
-// into a compact FIXED-SIZE 7x7 matrix (on the stack, no heap allocation) with
-// the LOCAL indices
-//     P   = 0   (pt)
-//     ETA = 1   (ctg theta)
-//     PHI = 2   (phi)
-//     R   = 3   (rho)
-//     T   = 5   (ct_out) for the OUTPUT methods / 6 (ct_in) for the INPUT ones,
-// instead of a 7x7 sub-block of a full N x N matrix. The reads from x keep
-// using the ABSOLUTE indices bi..bi+6, because x is always the full vector.
+// Local index names used below:
+//     P   = 0   pt
+//     ETA = 1   ctg(theta)
+//     PHI = 2   phi
+//     R   = 3   rho
+//     T   = 5   ct_out  (OUTPUT methods)  /  6  ct_in  (INPUT methods)
+// tz (index 4) never receives a second derivative: the trajectory depends on it
+// linearly. The reads from x keep the ABSOLUTE indices bi..bi+6, because x is
+// always the full parameter vector.
 //
-// This preserves the mathematics bit-for-bit and removes, per call, a 20.8 kB
-// heap allocation and 20.8 kB of read+write traffic (for the four-pion
-// hypothesis, N = 51). Note that tz (index 4) never receives a second
-// derivative for the trajectory parameterisation (it enters linearly), so no
-// local constant is defined for it.
+// scale = +1 adds the contribution, scale = -1 subtracts it, scale = 0 is a
+// no-op. The fallback branch (triggered only if the accumulator cannot host the
+// 7x7 block) calls the full calc* method, so the result is always correct.
 // =============================================================================
 
 void kfcmd::core::ChargedParticle::addOutputD2MomentumComponent(
@@ -928,15 +969,11 @@ void kfcmd::core::ChargedParticle::addOutputD2MomentumComponent(
   if (0. == scale) return;
   const long bi = getBeginIndex();
   const long n = getN();
-  // Defensive check: the block-only path requires the accumulator to be large
-  // enough to host the whole block. If not (a misconfigured caller), fall back
-  // to the generic full-matrix path, which is always correct.
   if ((n != 7) || (bi < 0) || (result->rows() < bi + n) ||
       (result->cols() < bi + n)) {
     *result += scale * calcOutputD2MomentumComponent(x, component);
     return;
   }
-
   const long P = 0, ETA = 1, PHI = 2, T = 5;
   const long pt_i = bi;
   const long eta_i = bi + 1;
@@ -1045,7 +1082,6 @@ void kfcmd::core::ChargedParticle::addInputD2MomentumComponent(
     *result += scale * calcInputD2MomentumComponent(x, component);
     return;
   }
-
   const long P = 0, ETA = 1, PHI = 2, T = 6;
   const long pt_i = bi;
   const long eta_i = bi + 1;
@@ -1154,7 +1190,6 @@ void kfcmd::core::ChargedParticle::addOutputD2VertexComponent(
     *result += scale * calcOutputD2VertexComponent(x, component);
     return;
   }
-
   const long P = 0, ETA = 1, PHI = 2, R = 3, T = 5;
   const long pt_i = bi;
   const long eta_i = bi + 1;
@@ -1197,8 +1232,8 @@ void kfcmd::core::ChargedParticle::addOutputD2VertexComponent(
   double dz = pt * eta * ct_out / energy;
   switch (component) {
     case kfbase::core::VERTEX_X:
-      blk(P, P) = 2. * dw_dpt * ct_out * cosA / qBc + r * d2w_d2pt * ct_out * cosA -
-        r * dw_dpt * dw_dpt * ct2 * sinA;
+      blk(P, P) = 2. * dw_dpt * ct_out * cosA / qBc +
+        r * d2w_d2pt * ct_out * cosA - r * dw_dpt * dw_dpt * ct2 * sinA;
       blk(P, ETA) = dw_deta * ct_out * cosA / qBc +
         r * d2w_dpt_deta * ct_out * cosA - r * dw_dpt * dw_deta * ct2 * sinA;
       blk(ETA, P) = blk(P, ETA);
@@ -1207,7 +1242,8 @@ void kfcmd::core::ChargedParticle::addOutputD2VertexComponent(
       blk(P, T) = w * cosA / qBc + r * dw_dpt * cosA -
         w * r * dw_dpt * ct_out * sinA;
       blk(T, P) = blk(P, T);
-      blk(ETA, ETA) = r * d2w_d2eta * ct_out * cosA - r * dw_deta * dw_deta * ct2 * sinA;
+      blk(ETA, ETA) = r * d2w_d2eta * ct_out * cosA -
+        r * dw_deta * dw_deta * ct2 * sinA;
       blk(ETA, PHI) = r * dw_deta * ct_out * sinA;
       blk(PHI, ETA) = blk(ETA, PHI);
       blk(ETA, T) = r * dw_deta * cosA - w * r * dw_deta * ct_out * sinA;
@@ -1220,16 +1256,18 @@ void kfcmd::core::ChargedParticle::addOutputD2VertexComponent(
       blk(T, T) = -w * w * r * sinA;
       break;
     case kfbase::core::VERTEX_Y:
-      blk(P, P) = -2. * dw_dpt * ct_out * sinA / qBc - r * d2w_d2pt * ct_out * sinA -
-        r * dw_dpt * dw_dpt * ct2 * cosA;
-      blk(P, ETA) = -dw_deta * ct_out * sinA / qBc - r * d2w_dpt_deta * ct_out * sinA -
-        r * dw_dpt * dw_deta * ct2 * cosA;
+      blk(P, P) = -2. * dw_dpt * ct_out * sinA / qBc -
+        r * d2w_d2pt * ct_out * sinA - r * dw_dpt * dw_dpt * ct2 * cosA;
+      blk(P, ETA) = -dw_deta * ct_out * sinA / qBc -
+        r * d2w_dpt_deta * ct_out * sinA - r * dw_dpt * dw_deta * ct2 * cosA;
       blk(ETA, P) = blk(P, ETA);
       blk(P, PHI) = (sinP + sinA) / qBc + r * dw_dpt * ct_out * cosA;
       blk(PHI, P) = blk(P, PHI);
-      blk(P, T) = -w * sinA / qBc - r * dw_dpt * sinA - r * dw_dpt * w * ct_out * cosA;
+      blk(P, T) = -w * sinA / qBc - r * dw_dpt * sinA -
+        r * dw_dpt * w * ct_out * cosA;
       blk(T, P) = blk(P, T);
-      blk(ETA, ETA) = -r * d2w_d2eta * ct_out * sinA - r * dw_deta * dw_deta * ct2 * cosA;
+      blk(ETA, ETA) = -r * d2w_d2eta * ct_out * sinA -
+        r * dw_deta * dw_deta * ct2 * cosA;
       blk(ETA, PHI) = r * dw_deta * ct_out * cosA;
       blk(PHI, ETA) = blk(ETA, PHI);
       blk(ETA, T) = -r * dw_deta * sinA - w * r * dw_deta * ct_out * cosA;
@@ -1244,8 +1282,10 @@ void kfcmd::core::ChargedParticle::addOutputD2VertexComponent(
     case kfbase::core::VERTEX_Z:
       blk(P, P) = -2. * eta * ct_out * de_dpt / energy / energy +
         2. * dz * de_dpt * de_dpt / energy / energy - dz * d2e_d2pt / energy;
-      blk(P, ETA) = ct_out / energy - eta * ct_out * de_deta / energy / energy -
-        pt * ct_out * de_dpt / energy / energy + 2. * dz * de_dpt * de_deta / energy / energy -
+      blk(P, ETA) = ct_out / energy -
+        eta * ct_out * de_deta / energy / energy -
+        pt * ct_out * de_dpt / energy / energy +
+        2. * dz * de_dpt * de_deta / energy / energy -
         dz * d2e_dpt_deta / energy;
       blk(ETA, P) = blk(P, ETA);
       blk(P, T) = eta / energy - pt * eta * de_dpt / energy / energy;
@@ -1271,7 +1311,6 @@ void kfcmd::core::ChargedParticle::addInputD2VertexComponent(
     *result += scale * calcInputD2VertexComponent(x, component);
     return;
   }
-
   const long P = 0, ETA = 1, PHI = 2, R = 3, T = 6;
   const long pt_i = bi;
   const long eta_i = bi + 1;
@@ -1314,8 +1353,8 @@ void kfcmd::core::ChargedParticle::addInputD2VertexComponent(
   double dz = pt * eta * ct_in / energy;
   switch (component) {
     case kfbase::core::VERTEX_X:
-      blk(P, P) = 2. * dw_dpt * ct_in * cosA / qBc + r * d2w_d2pt * ct_in * cosA -
-        r * dw_dpt * dw_dpt * ct2 * sinA;
+      blk(P, P) = 2. * dw_dpt * ct_in * cosA / qBc +
+        r * d2w_d2pt * ct_in * cosA - r * dw_dpt * dw_dpt * ct2 * sinA;
       blk(P, ETA) = dw_deta * ct_in * cosA / qBc +
         r * d2w_dpt_deta * ct_in * cosA - r * dw_dpt * dw_deta * ct2 * sinA;
       blk(ETA, P) = blk(P, ETA);
@@ -1324,7 +1363,8 @@ void kfcmd::core::ChargedParticle::addInputD2VertexComponent(
       blk(P, T) = w * cosA / qBc + r * dw_dpt * cosA -
         w * r * dw_dpt * ct_in * sinA;
       blk(T, P) = blk(P, T);
-      blk(ETA, ETA) = r * d2w_d2eta * ct_in * cosA - r * dw_deta * dw_deta * ct2 * sinA;
+      blk(ETA, ETA) = r * d2w_d2eta * ct_in * cosA -
+        r * dw_deta * dw_deta * ct2 * sinA;
       blk(ETA, PHI) = r * dw_deta * ct_in * sinA;
       blk(PHI, ETA) = blk(ETA, PHI);
       blk(ETA, T) = r * dw_deta * cosA - w * r * dw_deta * ct_in * sinA;
@@ -1337,16 +1377,18 @@ void kfcmd::core::ChargedParticle::addInputD2VertexComponent(
       blk(T, T) = -w * w * r * sinA;
       break;
     case kfbase::core::VERTEX_Y:
-      blk(P, P) = -2. * dw_dpt * ct_in * sinA / qBc - r * d2w_d2pt * ct_in * sinA -
-        r * dw_dpt * dw_dpt * ct2 * cosA;
-      blk(P, ETA) = -dw_deta * ct_in * sinA / qBc - r * d2w_dpt_deta * ct_in * sinA -
-        r * dw_dpt * dw_deta * ct2 * cosA;
+      blk(P, P) = -2. * dw_dpt * ct_in * sinA / qBc -
+        r * d2w_d2pt * ct_in * sinA - r * dw_dpt * dw_dpt * ct2 * cosA;
+      blk(P, ETA) = -dw_deta * ct_in * sinA / qBc -
+        r * d2w_dpt_deta * ct_in * sinA - r * dw_dpt * dw_deta * ct2 * cosA;
       blk(ETA, P) = blk(P, ETA);
       blk(P, PHI) = (sinP + sinA) / qBc + r * dw_dpt * ct_in * cosA;
       blk(PHI, P) = blk(P, PHI);
-      blk(P, T) = -w * sinA / qBc - r * dw_dpt * sinA - r * dw_dpt * w * ct_in * cosA;
+      blk(P, T) = -w * sinA / qBc - r * dw_dpt * sinA -
+        r * dw_dpt * w * ct_in * cosA;
       blk(T, P) = blk(P, T);
-      blk(ETA, ETA) = -r * d2w_d2eta * ct_in * sinA - r * dw_deta * dw_deta * ct2 * cosA;
+      blk(ETA, ETA) = -r * d2w_d2eta * ct_in * sinA -
+        r * dw_deta * dw_deta * ct2 * cosA;
       blk(ETA, PHI) = r * dw_deta * ct_in * cosA;
       blk(PHI, ETA) = blk(ETA, PHI);
       blk(ETA, T) = -r * dw_deta * sinA - w * r * dw_deta * ct_in * cosA;
@@ -1361,8 +1403,10 @@ void kfcmd::core::ChargedParticle::addInputD2VertexComponent(
     case kfbase::core::VERTEX_Z:
       blk(P, P) = -2. * eta * ct_in * de_dpt / energy / energy +
         2. * dz * de_dpt * de_dpt / energy / energy - dz * d2e_d2pt / energy;
-      blk(P, ETA) = ct_in / energy - eta * ct_in * de_deta / energy / energy -
-        pt * ct_in * de_dpt / energy / energy + 2. * dz * de_dpt * de_deta / energy / energy -
+      blk(P, ETA) = ct_in / energy -
+        eta * ct_in * de_deta / energy / energy -
+        pt * ct_in * de_dpt / energy / energy +
+        2. * dz * de_dpt * de_deta / energy / energy -
         dz * d2e_dpt_deta / energy;
       blk(ETA, P) = blk(P, ETA);
       blk(P, T) = eta / energy - pt * eta * de_dpt / energy / energy;
@@ -1377,23 +1421,269 @@ void kfcmd::core::ChargedParticle::addInputD2VertexComponent(
 }
 
 // =============================================================================
+// Block-only accumulators of the FIRST derivatives (gradients).
+//
+// Each method reproduces the corresponding calc*D*Component() method verbatim;
+// the only difference is the destination: the (at most five) non-zero entries
+// are added into the caller's buffer at the ABSOLUTE indices of this track's
+// block, instead of being placed into a freshly allocated full-length vector.
+//
+// scale = +1 adds the gradient, scale = -1 subtracts it, scale = 0 is a no-op -
+// exactly the semantics expected by the constraints, which sum the inputs and
+// subtract the outputs.
+//
+// The fallback branch (used only if the caller's buffer cannot host the block)
+// calls the original method, so the result is always correct.
+// =============================================================================
+
+void kfcmd::core::ChargedParticle::addOutputDMomentumComponent(
+    const Eigen::VectorXd& x, kfbase::core::MOMENT_COMPONENT component,
+    double scale, Eigen::VectorXd* result) const {
+  if (!result) return;
+  if (0. == scale) return;
+  const long bi = getBeginIndex();
+  const long n = getN();
+  if ((n != 7) || (bi < 0) || (result->size() < bi + n)) {
+    *result += scale * calcOutputDMomentumComponent(x, component);
+    return;
+  }
+  const long pt_i = bi;
+  const long time_i = bi + 5;
+  double ct_out = x(time_i);
+  double m = getMass();
+  double m2 = m * m;
+  double eta = x(pt_i + 1);
+  double eta2 = eta * eta;
+  double pt = x(pt_i);
+  double pt2 = pt * pt;
+  double energy = std::sqrt(m2 + (1 + eta2) * pt2);
+  double qBc = getCharge() * getMagneticField() * _c;
+  double w = qBc / energy;
+  double dw_de = -w / energy;
+  double de_dpt = pt * (1 + eta2) / energy;
+  double de_deta = pt2 * eta / energy;
+  double dw_dpt = dw_de * de_dpt;
+  double dw_deta = dw_de * de_deta;
+  double alpha = w * ct_out - x(pt_i + 2);
+  double sinA = std::sin(alpha);
+  double cosA = std::cos(alpha);
+  double px = pt * cosA;
+  double py = -pt * sinA;
+  switch (component) {
+    case kfbase::core::MOMENT_X:
+      (*result)(pt_i + 2) += scale * (-py);
+      (*result)(pt_i) += scale * (cosA + dw_dpt * py * ct_out);
+      (*result)(pt_i + 1) += scale * (dw_deta * py * ct_out);
+      (*result)(time_i) += scale * (w * py);
+      break;
+    case kfbase::core::MOMENT_Y:
+      (*result)(pt_i + 2) += scale * px;
+      (*result)(pt_i) += scale * (-sinA - dw_dpt * px * ct_out);
+      (*result)(pt_i + 1) += scale * (-dw_deta * px * ct_out);
+      (*result)(time_i) += scale * (-w * px);
+      break;
+    case kfbase::core::MOMENT_Z:
+      (*result)(pt_i) += scale * eta;
+      (*result)(pt_i + 1) += scale * pt;
+      break;
+    case kfbase::core::MOMENT_E:
+      (*result)(pt_i) += scale * de_dpt;
+      (*result)(pt_i + 1) += scale * de_deta;
+      break;
+  }
+}
+
+void kfcmd::core::ChargedParticle::addInputDMomentumComponent(
+    const Eigen::VectorXd& x, kfbase::core::MOMENT_COMPONENT component,
+    double scale, Eigen::VectorXd* result) const {
+  if (!result) return;
+  if (0. == scale) return;
+  const long bi = getBeginIndex();
+  const long n = getN();
+  if ((n != 7) || (bi < 0) || (result->size() < bi + n)) {
+    *result += scale * calcInputDMomentumComponent(x, component);
+    return;
+  }
+  const long pt_i = bi;
+  const long time_i = bi + 6;
+  double ct_in = x(time_i);
+  double m = getMass();
+  double m2 = m * m;
+  double eta = x(pt_i + 1);
+  double eta2 = eta * eta;
+  double pt = x(pt_i);
+  double pt2 = pt * pt;
+  double energy = std::sqrt(m2 + (1 + eta2) * pt2);
+  double qBc = getCharge() * getMagneticField() * _c;
+  double w = qBc / energy;
+  double dw_de = -w / energy;
+  double de_dpt = pt * (1 + eta2) / energy;
+  double de_deta = pt2 * eta / energy;
+  double dw_dpt = dw_de * de_dpt;
+  double dw_deta = dw_de * de_deta;
+  double alpha = w * ct_in - x(pt_i + 2);
+  double sinA = std::sin(alpha);
+  double cosA = std::cos(alpha);
+  double px = pt * cosA;
+  double py = -pt * sinA;
+  switch (component) {
+    case kfbase::core::MOMENT_X:
+      (*result)(pt_i + 2) += scale * (-py);
+      (*result)(pt_i) += scale * (cosA + dw_dpt * py * ct_in);
+      (*result)(pt_i + 1) += scale * (dw_deta * py * ct_in);
+      (*result)(time_i) += scale * (w * py);
+      break;
+    case kfbase::core::MOMENT_Y:
+      (*result)(pt_i + 2) += scale * px;
+      (*result)(pt_i) += scale * (-sinA - dw_dpt * px * ct_in);
+      (*result)(pt_i + 1) += scale * (-dw_deta * px * ct_in);
+      (*result)(time_i) += scale * (-w * px);
+      break;
+    case kfbase::core::MOMENT_Z:
+      (*result)(pt_i) += scale * eta;
+      (*result)(pt_i + 1) += scale * pt;
+      break;
+    case kfbase::core::MOMENT_E:
+      (*result)(pt_i) += scale * de_dpt;
+      (*result)(pt_i + 1) += scale * de_deta;
+      break;
+  }
+}
+
+void kfcmd::core::ChargedParticle::addOutputDVertexComponent(
+    const Eigen::VectorXd& x, kfbase::core::VERTEX_COMPONENT component,
+    double scale, Eigen::VectorXd* result) const {
+  if (!result) return;
+  if (0. == scale) return;
+  const long bi = getBeginIndex();
+  const long n = getN();
+  if ((n != 7) || (bi < 0) || (result->size() < bi + n)) {
+    *result += scale * calcOutputDVertexComponent(x, component);
+    return;
+  }
+  const long pt_i = bi;
+  const long time_i = bi + 5;
+  double ct_out = x(time_i);
+  double m = getMass();
+  double eta = x(pt_i + 1);
+  double eta2 = eta * eta;
+  double pt = x(pt_i);
+  double pt2 = pt * pt;
+  double c0 = 1 + eta2;
+  double energy = std::sqrt(m * m + c0 * pt2);
+  double qBc = getCharge() * getMagneticField() * _c;
+  double r = pt / qBc;
+  double w = qBc / energy;
+  double phi = x(pt_i + 2);
+  double alpha = w * ct_out - phi;
+  double a = r - x(pt_i + 3);
+  double dw_de = -w / energy;
+  double de_dpt = pt * c0 / energy;
+  double de_deta = pt2 * eta / energy;
+  double dw_dpt = dw_de * de_dpt;
+  double dw_deta = dw_de * de_deta;
+  double cosA = std::cos(alpha);
+  double sinA = std::sin(alpha);
+  double cosP = std::cos(phi);
+  double sinP = std::sin(phi);
+  double dz = pt * eta * ct_out / energy;
+  switch (component) {
+    case kfbase::core::VERTEX_X:
+      (*result)(pt_i) += scale * ((sinP + sinA) / qBc + r * dw_dpt * ct_out * cosA);
+      (*result)(pt_i + 1) += scale * (r * dw_deta * ct_out * cosA);
+      (*result)(pt_i + 2) += scale * (a * cosP - r * cosA);
+      (*result)(pt_i + 3) += scale * (-sinP);
+      (*result)(time_i) += scale * (w * r * cosA);
+      break;
+    case kfbase::core::VERTEX_Y:
+      (*result)(pt_i) += scale * ((cosA - cosP) / qBc - r * dw_dpt * ct_out * sinA);
+      (*result)(pt_i + 1) += scale * (-r * dw_deta * ct_out * sinA);
+      (*result)(pt_i + 2) += scale * (a * sinP + r * sinA);
+      (*result)(pt_i + 3) += scale * cosP;
+      (*result)(time_i) += scale * (-w * r * sinA);
+      break;
+    case kfbase::core::VERTEX_Z:
+      (*result)(pt_i) += scale * (eta * ct_out / energy - dz * de_dpt / energy);
+      (*result)(pt_i + 1) += scale * (pt * ct_out / energy - dz * de_deta / energy);
+      (*result)(pt_i + 4) += scale;
+      (*result)(time_i) += scale * (pt * eta / energy);
+      break;
+  }
+}
+
+void kfcmd::core::ChargedParticle::addInputDVertexComponent(
+    const Eigen::VectorXd& x, kfbase::core::VERTEX_COMPONENT component,
+    double scale, Eigen::VectorXd* result) const {
+  if (!result) return;
+  if (0. == scale) return;
+  const long bi = getBeginIndex();
+  const long n = getN();
+  if ((n != 7) || (bi < 0) || (result->size() < bi + n)) {
+    *result += scale * calcInputDVertexComponent(x, component);
+    return;
+  }
+  const long pt_i = bi;
+  const long time_i = bi + 6;
+  double ct_in = x(time_i);
+  double m = getMass();
+  double eta = x(pt_i + 1);
+  double eta2 = eta * eta;
+  double pt = x(pt_i);
+  double pt2 = pt * pt;
+  double c0 = 1 + eta2;
+  double energy = std::sqrt(m * m + c0 * pt2);
+  double qBc = getCharge() * getMagneticField() * _c;
+  double r = pt / qBc;
+  double w = qBc / energy;
+  double phi = x(pt_i + 2);
+  double alpha = w * ct_in - phi;
+  double a = r - x(pt_i + 3);
+  double dw_de = -w / energy;
+  double de_dpt = pt * c0 / energy;
+  double de_deta = pt2 * eta / energy;
+  double dw_dpt = dw_de * de_dpt;
+  double dw_deta = dw_de * de_deta;
+  double cosA = std::cos(alpha);
+  double sinA = std::sin(alpha);
+  double cosP = std::cos(phi);
+  double sinP = std::sin(phi);
+  double dz = pt * eta * ct_in / energy;
+  switch (component) {
+    case kfbase::core::VERTEX_X:
+      (*result)(pt_i) += scale * ((sinP + sinA) / qBc + r * dw_dpt * ct_in * cosA);
+      (*result)(pt_i + 1) += scale * (r * dw_deta * ct_in * cosA);
+      (*result)(pt_i + 2) += scale * (a * cosP - r * cosA);
+      (*result)(pt_i + 3) += scale * (-sinP);
+      (*result)(time_i) += scale * (w * r * cosA);
+      break;
+    case kfbase::core::VERTEX_Y:
+      (*result)(pt_i) += scale * ((cosA - cosP) / qBc - r * dw_dpt * ct_in * sinA);
+      (*result)(pt_i + 1) += scale * (-r * dw_deta * ct_in * sinA);
+      (*result)(pt_i + 2) += scale * (a * sinP + r * sinA);
+      (*result)(pt_i + 3) += scale * cosP;
+      (*result)(time_i) += scale * (-w * r * sinA);
+      break;
+    case kfbase::core::VERTEX_Z:
+      (*result)(pt_i) += scale * (eta * ct_in / energy - dz * de_dpt / energy);
+      (*result)(pt_i + 1) += scale * (pt * ct_in / energy - dz * de_deta / energy);
+      (*result)(pt_i + 4) += scale;
+      (*result)(time_i) += scale * (pt * eta / energy);
+      break;
+  }
+}
+
+// =============================================================================
 // Accessors of the magnetic field and of the beam position constants.
 //
-// The particle does not store the numerical value of the magnetic field or of
-// the beam position: it stores an ITERATOR to the corresponding entry of the
-// optimizer's unordered map of constants (see Function::getConstants()). The
-// iterators are obtained once, at the moment the particle is registered in a
-// hypothesis (kfbase::core::Hypothesis::addChargedParticle() calls
-// setMagneticField/setBeamX/setBeamY), and are dereferenced on every evaluation
-// of the trajectory. This keeps the constants shared and changeable per event
-// (setBeamXY() updates them for each event without touching the particles).
+// The particle does not store the numerical values: it stores an ITERATOR into
+// the optimizer's unordered map of constants, so that setBeamXY() can change the
+// beam position for every event without touching the particles, and so that a
+// change of the magnetic field is seen by all the tracks at once.
 //
-// The four definitions below ARE REQUIRED: the declarations in the header are
-// not enough, because these functions are actually called from other
-// translation units (kfcmd::core::Hypothesis::addChargedParticle and every
-// evaluation of the trajectory / four-momentum). Without them the shared
-// library is linked with unresolved symbols and every downstream executable
-// fails with "undefined reference to ...".
+// These four definitions are MANDATORY: without them libkfcmd_core.so is linked
+// with unresolved symbols and every downstream executable fails with
+//     undefined reference to `kfcmd::core::ChargedParticle::setBeamX(...)'
+// and the three analogues.
 // =============================================================================
 
 void kfcmd::core::ChargedParticle::setMagneticField(const std::string& name) {
@@ -1421,9 +1711,9 @@ void kfcmd::core::ChargedParticle::setBeamY(const std::string& name) {
 }
 
 double kfcmd::core::ChargedParticle::getMagneticField() const {
-  // Dereferenced on every call of the trajectory formulas; the iterator points
+  // Dereferenced on every evaluation of the trajectory. The iterator points
   // into the optimizer's constants map, which is filled before the first
-  // optimization and is not modified afterwards (setBeamXY changes the VALUE
-  // behind an existing key, which does not invalidate the iterator).
+  // optimization; setBeamXY() changes the VALUE behind an existing key, which
+  // does not invalidate the iterator.
   return _magnetFieldIterator->second;
 }

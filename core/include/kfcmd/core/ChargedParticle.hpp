@@ -35,30 +35,10 @@
 
 namespace kfcmd {
   namespace core {
-    /**
-     * Implementation of a facility that describes charged particle
-     * properties in the case of the CMD-3 detector ussage.
-     */
     class ChargedParticle : public kfbase::core::VertexParticle {
     public:
-      //! A constructor
-      /*!
-       * @param name (particle name)
-       *
-       * @param mass (particle mass)
-       *
-       * @param charge (particle charge)
-       */
       ChargedParticle(const std::string&, double, double);
-      //! A destructor
       virtual ~ChargedParticle();
-      //! A magnet field setter
-      /*!
-       * This method tells to particle name of the optimizer constant that represent
-       * a magnetic field.
-       *
-       * @param name (name of a constant)
-       */
       void setMagneticField(const std::string&);
       void setBeamX(const std::string&);
       void setBeamY(const std::string&);
@@ -75,25 +55,7 @@ namespace kfcmd {
       virtual Eigen::MatrixXd calcOutputD2VertexComponent(const Eigen::VectorXd&, kfbase::core::VERTEX_COMPONENT) const override final;
       virtual Eigen::MatrixXd calcInputD2VertexComponent(const Eigen::VectorXd&, kfbase::core::VERTEX_COMPONENT) const override final;
 
-      // -----------------------------------------------------------------------
-      // PERF: block-only accumulation of the second derivatives.
-      //
-      // The four-momentum and the vertex position of a charged track depend on
-      // the SEVEN parameters of that very track only, so every second
-      // derivative is entirely contained in the 7x7 diagonal block of the
-      // track. The four overrides below write directly into that block of the
-      // caller's N x N accumulator instead of building the full N x N matrix:
-      // 392 bytes of the block versus 20.8 kB of the full matrix for the
-      // four-pion hypothesis (N = 51), i.e. 53 times less memory traffic, and
-      // no separate temporary heap allocation (a fixed 7x7 matrix lives on the
-      // stack).
-      //
-      // The mathematical content is identical to the corresponding
-      // calc{Output,Input}D2{Momentum,Vertex}Component(): the same formulas are
-      // evaluated, only the indices at which the results are written differ
-      // (local indices 0..6 of the block instead of the absolute indices
-      // getBeginIndex()..getBeginIndex()+6 of the full vector).
-      // -----------------------------------------------------------------------
+      // PERF: block-only second derivatives (added in the previous round)
       virtual void addOutputD2MomentumComponent(
           const Eigen::VectorXd&, kfbase::core::MOMENT_COMPONENT,
           double, Eigen::MatrixXd*) const override final;
@@ -106,13 +68,38 @@ namespace kfcmd {
       virtual void addInputD2VertexComponent(
           const Eigen::VectorXd&, kfbase::core::VERTEX_COMPONENT,
           double, Eigen::MatrixXd*) const override final;
+
+      // -----------------------------------------------------------------------
+      // PERF: block-only GRADIENTS.
+      //
+      // The four-momentum and the vertex position of a charged track depend on
+      // the seven parameters of that very track only, so each gradient has at
+      // most five non-zero entries inside the 7-element block of the track.
+      // The overrides below write those entries directly into the caller's
+      // buffer: 5 multiplications and 5 additions instead of a heap allocation
+      // of a full-length vector plus a memset plus a full-length addition.
+      //
+      // This is the operation that dominates a gradient-based external solver
+      // (SLSQP asks for the Jacobian of the constraints at every trial point of
+      // its line search), so the change is what makes the NLopt path
+      // competitive in speed.
+      // -----------------------------------------------------------------------
+      virtual void addOutputDMomentumComponent(
+          const Eigen::VectorXd&, kfbase::core::MOMENT_COMPONENT,
+          double, Eigen::VectorXd*) const override final;
+      virtual void addInputDMomentumComponent(
+          const Eigen::VectorXd&, kfbase::core::MOMENT_COMPONENT,
+          double, Eigen::VectorXd*) const override final;
+      virtual void addOutputDVertexComponent(
+          const Eigen::VectorXd&, kfbase::core::VERTEX_COMPONENT,
+          double, Eigen::VectorXd*) const override final;
+      virtual void addInputDVertexComponent(
+          const Eigen::VectorXd&, kfbase::core::VERTEX_COMPONENT,
+          double, Eigen::VectorXd*) const override final;
     protected:
-      //! A magnetic field getter
       double getMagneticField() const;
     private:
-      //! A constant that proportional to the light velocity
       static const double _c;
-      //! An iterator that points to a magnet field constant
       std::unordered_map<std::string, double>::const_iterator _magnetFieldIterator;
       std::unordered_map<std::string, double>::const_iterator _beamX;
       std::unordered_map<std::string, double>::const_iterator _beamY;
