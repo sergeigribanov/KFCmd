@@ -74,6 +74,38 @@ namespace kfcmd {
       virtual Eigen::VectorXd calcInputDVertexComponent(const Eigen::VectorXd&, kfbase::core::VERTEX_COMPONENT) const override final;
       virtual Eigen::MatrixXd calcOutputD2VertexComponent(const Eigen::VectorXd&, kfbase::core::VERTEX_COMPONENT) const override final;
       virtual Eigen::MatrixXd calcInputD2VertexComponent(const Eigen::VectorXd&, kfbase::core::VERTEX_COMPONENT) const override final;
+
+      // -----------------------------------------------------------------------
+      // PERF: block-only accumulation of the second derivatives.
+      //
+      // The four-momentum and the vertex position of a charged track depend on
+      // the SEVEN parameters of that very track only, so every second
+      // derivative is entirely contained in the 7x7 diagonal block of the
+      // track. The four overrides below write directly into that block of the
+      // caller's N x N accumulator instead of building the full N x N matrix:
+      // 392 bytes of the block versus 20.8 kB of the full matrix for the
+      // four-pion hypothesis (N = 51), i.e. 53 times less memory traffic, and
+      // no separate temporary heap allocation (a fixed 7x7 matrix lives on the
+      // stack).
+      //
+      // The mathematical content is identical to the corresponding
+      // calc{Output,Input}D2{Momentum,Vertex}Component(): the same formulas are
+      // evaluated, only the indices at which the results are written differ
+      // (local indices 0..6 of the block instead of the absolute indices
+      // getBeginIndex()..getBeginIndex()+6 of the full vector).
+      // -----------------------------------------------------------------------
+      virtual void addOutputD2MomentumComponent(
+          const Eigen::VectorXd&, kfbase::core::MOMENT_COMPONENT,
+          double, Eigen::MatrixXd*) const override final;
+      virtual void addInputD2MomentumComponent(
+          const Eigen::VectorXd&, kfbase::core::MOMENT_COMPONENT,
+          double, Eigen::MatrixXd*) const override final;
+      virtual void addOutputD2VertexComponent(
+          const Eigen::VectorXd&, kfbase::core::VERTEX_COMPONENT,
+          double, Eigen::MatrixXd*) const override final;
+      virtual void addInputD2VertexComponent(
+          const Eigen::VectorXd&, kfbase::core::VERTEX_COMPONENT,
+          double, Eigen::MatrixXd*) const override final;
     protected:
       //! A magnetic field getter
       double getMagneticField() const;
@@ -85,7 +117,7 @@ namespace kfcmd {
       std::unordered_map<std::string, double>::const_iterator _beamX;
       std::unordered_map<std::string, double>::const_iterator _beamY;
     };
-  }  // namespace core
+  } // namespace core
 } // namespace kfcmd
 
 #endif
